@@ -107,6 +107,21 @@ export function normSymbol(s) {
   return s;
 }
 export const alertKey = (a) => String(a.id || `${a.symbol}|${a.market}|${a.op}|${a.price}|${a.createdAt}`);
+// Cảnh báo theo đường vẽ (30/12): command.lineAlerts. Công thức PHẢI giống quang-workspace/src/lib/lineAlerts.js
+const WEEK = 604800, OFF = 172800, ANCHOR = 165600; // Forex nghỉ thứ Sáu 22:00 UTC → Chủ nhật 22:00 UTC
+export function tradingSec(t) { const u = t - ANCHOR, w = Math.floor(u / WEEK); return t - (w * OFF + Math.min(u - w * WEEK, OFF)); }
+export function lineValueAt(line, t) {
+  const { t1, p1, t2, p2, log, wk } = line;
+  if (p1 === p2) return p1;
+  const x = wk ? tradingSec : (v) => v, span = x(t2) - x(t1);
+  if (!span) return p1;
+  const k = (x(t) - x(t1)) / span;
+  return log && p1 > 0 && p2 > 0 ? Math.exp(Math.log(p1) + k * (Math.log(p2) - Math.log(p1))) : p1 + k * (p2 - p1);
+}
+const LINE_NAME = { hline: "đường ngang", hray: "tia ngang", trend: "đường xu hướng", ray: "tia", xline: "đường kéo dài", channel: "kênh", rect: "vùng giá" };
+const EDGE_NAME = { a: "cạnh gốc", b: "cạnh song song", top: "mép trên", bottom: "mép dưới" };
+export const lineName = (a) => `${LINE_NAME[a.kind] || "đường vẽ"}${a.edge ? ` (${EDGE_NAME[a.edge]})` : ""}`;
+
 export function pendingAlerts(alerts) {
   const out = [];
   for (const a of Array.isArray(alerts) ? alerts : []) {
@@ -114,7 +129,9 @@ export function pendingAlerts(alerts) {
     const mt5 = a.market === "mt5"; // 09/11: cảnh báo Forex/CFD từ tab Thị trường Forex — mã giữ nguyên (XAUUSD), giá lấy từ cầu nối MT5
     const op = OPS[String(a.op ?? "").trim()], target = num(a.price), symbol = mt5 ? String(a.symbol || "").toUpperCase().replace(/[^A-Z0-9]/g, "") : normSymbol(a.symbol);
     if (!op || target == null || target <= 0 || !symbol) continue;
-    out.push({ key: alertKey(a), a, op, target, symbol, market: mt5 ? "mt5" : a.market === "spot" ? "spot" : "futures" });
+    const l = a.line, line = l && [l.t1, l.p1, l.t2, l.p2].every((v) => typeof v === "number" && isFinite(v)) ? l : null;
+    if (l && !line) continue; // đường hỏng dữ liệu → không báo bừa theo giá lúc đặt
+    out.push({ key: alertKey(a), a, op, target, symbol, market: mt5 ? "mt5" : a.market === "spot" ? "spot" : "futures", ...(line ? { line } : {}) });
   }
   return out;
 }
@@ -123,12 +140,18 @@ export function decidePriceAlerts(pend, prices, now) {
   for (const p of pend) {
     const got = prices[`${p.market}|${p.symbol}`]; if (!got) continue;
     const [price, approx, ex] = got;
-    // Forex: nến M5 đang chạy cho biết giá có CHẠM mức trong ≤ 5 phút qua dù giá hiện đã quay lại — chỉ tính nếu cảnh báo được tạo TRƯỚC khi nến này mở
-    const useBar = p.market === "mt5" && ex && toMs(p.a.createdAt) && toMs(p.a.createdAt) <= ex.barAt;
-    const seen = p.op === ">=" ? Math.max(price, useBar ? ex.hi : -Infinity) : Math.min(price, useBar ? ex.lo : Infinity);
-    if (!(p.op === ">=" ? seen >= p.target : seen <= p.target)) continue;
+    if (p.line?.from && now / 1000 < p.line.from) continue; // đường vẽ ở vùng tương lai: chưa tới lúc canh
+    const target = p.line ? lineValueAt(p.line, now / 1000) : p.target;
+    if (!(target > 0)) continue;
+    // Nến M5 cho biết giá có CHẠM mức trong vài phút qua dù giá hiện đã quay lại (Forex: mọi cảnh báo; coin: chỉ cảnh báo theo đường).
+    // Chỉ tính nến mở SAU khi cảnh báo được tạo / được kéo
+    const made = toMs(p.a.createdAt), bars = (p.market === "mt5" || p.line) && made ? [].concat(ex || []).filter((b) => made <= b.barAt) : [];
+    const seen = p.op === ">=" ? Math.max(price, ...bars.map((b) => b.hi)) : Math.min(price, ...bars.map((b) => b.lo));
+    if (!(p.op === ">=" ? seen >= target : seen <= target)) continue;
     const note = String(p.a.note || "").trim(), cur = p.market === "mt5" ? `Giá MT5 hiện ${fmtPrice(price)}${seen !== price ? ` (đã chạm ${fmtPrice(seen)} trong 5 phút qua)` : ""}` : `Giá ${p.market === "spot" ? "Spot" : "Futures"} hiện ${fmtPrice(price)}${approx ? " (tham chiếu giá spot)" : ""}`;
-    hits.push({ key: p.key, tag: `price-${p.key}`.slice(0, 64), url: p.market === "mt5" ? URL_FX : URL_MARKET, title: `🔔 ${p.symbol} ${p.op === ">=" ? "≥" : "≤"} ${fmtPrice(p.target)}`, body: note ? `${note} · ${cur}` : cur, set: { firedAt: now, firedPrice: seen } });
+    const what = p.line ? `chạm ${lineName(p.a)}` : `${p.op === ">=" ? "≥" : "≤"} ${fmtPrice(p.target)}`;
+    const text = p.line ? `${cur} · đường đang ở ${fmtPrice(target)}` : cur;
+    hits.push({ key: p.key, tag: `price-${p.key}`.slice(0, 64), url: p.market === "mt5" ? URL_FX : URL_MARKET, title: `🔔 ${p.symbol} ${what}`, body: note ? `${note} · ${text}` : text, set: { firedAt: now, firedPrice: seen } });
   }
   return hits;
 }
@@ -171,10 +194,18 @@ async function futuresPrices(symbols) {
   for (const [s, [r, k]] of Object.entries(refs)) if (sp[r] != null) out[s] = [sp[r] * k, true];
   return out;
 }
+// 2 nến M5 gần nhất cho cảnh báo theo đường (bắt cú chạm rồi quay đầu). Lỗi / bị chặn → bỏ qua, vẫn so giá hiện tại
+async function recentBars(market, symbol) {
+  for (const base of market === "spot" ? SPOT_HOSTS.map((h) => `${h}/api/v3`) : [`${FUT_HOST}/fapi/v1`]) {
+    try { return (await getJson(`${base}/klines?symbol=${encodeURIComponent(symbol)}&interval=5m&limit=2`)).map((k) => ({ barAt: Number(k[0]), hi: Number(k[2]), lo: Number(k[3]) })); } catch { /* thử nguồn sau */ }
+  }
+  return null;
+}
 async function fetchPrices(pend) {
   const out = {};
   for (const [s, v] of Object.entries(await futuresPrices(pend.filter((p) => p.market === "futures").map((p) => p.symbol)))) out[`futures|${s}`] = v;
   for (const [s, v] of Object.entries(await spotPrices(pend.filter((p) => p.market === "spot").map((p) => p.symbol)))) out[`spot|${s}`] = [v, false];
+  for (const k of new Set(pend.filter((p) => p.line && p.market !== "mt5").map((p) => `${p.market}|${p.symbol}`))) if (out[k]) out[k] = [out[k][0], out[k][1], await recentBars(...k.split("|"))];
   return out;
 }
 
@@ -221,7 +252,8 @@ export function decideTaskReminders(tasks, now, fired = []) {
 // ---------- gộp vào bản MỚI NHẤT ----------
 export function applyPatch(latest, sets, fired) {
   const merged = { ...structuredClone(latest), ...sets }; let n = 0;
-  if (Object.keys(fired).length && Array.isArray(merged.priceAlerts)) merged.priceAlerts = merged.priceAlerts.map((a) => { if (a && typeof a === "object" && !a.firedAt && fired[alertKey(a)]) { n++; return { ...a, ...fired[alertKey(a)] }; } return a; });
+  const mark = (a) => { if (a && typeof a === "object" && !a.firedAt && fired[alertKey(a)]) { n++; return { ...a, ...fired[alertKey(a)] }; } return a; };
+  if (Object.keys(fired).length) for (const k of ["priceAlerts", "lineAlerts"]) if (Array.isArray(merged[k])) merged[k] = merged[k].map(mark);
   return [merged, n];
 }
 
@@ -260,7 +292,7 @@ export async function run(api, token, uid, now, deps = { fetchPrices }) {
     }
   } catch (e) { console.log(`EA MT5: lỗi ${e.message}`); }
   try {
-    const pend = pendingAlerts(cmd.priceAlerts);
+    const pend = pendingAlerts([...(Array.isArray(cmd.priceAlerts) ? cmd.priceAlerts : []), ...(Array.isArray(cmd.lineAlerts) ? cmd.lineAlerts : [])]);
     if (pend.length) {
       const mk = pend.some((p) => p.market === "mt5") && api.readMkq ? await api.readMkq(token).catch(() => null) : null;
       const hits = decidePriceAlerts(pend, { ...(await deps.fetchPrices(pend)), ...mt5Prices(pend, mk, now) }, now); console.log(`Cảnh báo giá: ${pend.length} đang chờ, chạm ${hits.length}`); for (const h of hits) if (await api.push(token, uid, h)) fired[h.key] = h.set; }

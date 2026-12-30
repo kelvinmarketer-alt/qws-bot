@@ -1,6 +1,6 @@
 // Kiểm tra logic Worker bằng dữ liệu giả, không gọi mạng: node cf-monitor/test.mjs
 import assert from "node:assert/strict";
-import { fmtPrice, signed, viFixed, normSymbol, toMs, decideOffline, pendingAlerts, decidePriceAlerts, inDailyWindow, decideDaily, applyPatch, mt5Prices, run } from "./worker.js";
+import { lineValueAt, tradingSec, fmtPrice, signed, viFixed, normSymbol, toMs, decideOffline, pendingAlerts, decidePriceAlerts, inDailyWindow, decideDaily, applyPatch, mt5Prices, run } from "./worker.js";
 
 const MIN = 60000, now = Date.UTC(2026, 9, 20, 3, 0); // 10:00 giờ VN 20/10
 assert.equal(fmtPrice(85000), "85.000"); assert.equal(fmtPrice(85000.5), "85.000,5"); assert.equal(fmtPrice(0.00001234), "0,00001234"); assert.equal(fmtPrice(1.5), "1,5");
@@ -27,6 +27,26 @@ const alerts = [
 const pend = pendingAlerts(alerts); assert.deepEqual(pend.map((p) => p.key), ["a1", "a2"]);
 const hits = decidePriceAlerts(pend, { "futures|BTCUSDT": [85123.4, false], "spot|ETHUSDT": [2999.5, false] }, now);
 assert.equal(hits[0].title, "🔔 BTCUSDT ≥ 85.000"); assert.equal(hits[0].body, "chốt lời · Giá Futures hiện 85.123,4"); assert.equal(hits[1].url, "/coin?tab=market");
+
+// 2b) cảnh báo theo đường vẽ (cùng số liệu với tests/lineAlerts.test.js bên app)
+{
+  const s = now / 1000, H = 3600;
+  const line = { t1: s - 5 * H, p1: 100, t2: s + 5 * H, p2: 110 };
+  assert.equal(lineValueAt(line, s), 105);
+  assert.ok(Math.abs(lineValueAt({ ...line, p2: 200, log: true }, s) - Math.sqrt(100 * 200)) < 1e-9);
+  assert.equal(tradingSec(Date.UTC(2026, 11, 13, 23) / 1000) - tradingSec(Date.UTC(2026, 11, 11, 21) / 1000), 2 * H);
+  const mk = (extra) => ({ id: "l1", symbol: "BTCUSDT", market: "futures", op: ">=", price: 101, kind: "trend", edge: "", line, createdAt: now - 20 * MIN, ...extra });
+  const hit = (a, got) => decidePriceAlerts(pendingAlerts([a]), { "futures|BTCUSDT": got }, now);
+  assert.equal(hit(mk(), [104, false]).length, 0, "giá 104 chưa chạm đường đang ở 105 (dù đã vượt giá lúc đặt 101)");
+  const h = hit(mk(), [105.5, false]);
+  assert.equal(h[0].title, "🔔 BTCUSDT chạm đường xu hướng"); assert.equal(h[0].body, "Giá Futures hiện 105,5 · đường đang ở 105");
+  assert.equal(hit(mk(), [104, false, [{ barAt: now - 5 * MIN, hi: 106, lo: 103 }]]).length, 1, "râu nến chạm rồi quay đầu vẫn báo");
+  assert.equal(hit(mk({ createdAt: now - MIN }), [104, false, [{ barAt: now - 5 * MIN, hi: 106, lo: 103 }]]).length, 0, "nến mở trước khi đặt thì không tính");
+  assert.equal(hit(mk({ line: { ...line, from: s + H } }), [200, false]).length, 0, "đường vẽ ở tương lai chưa canh");
+  assert.equal(hit(mk({ line: { t1: "x" } }), [200, false]).length, 0, "đường hỏng không báo bừa");
+  const [m2, n2] = applyPatch({ lineAlerts: [mk()], priceAlerts: [] }, {}, { l1: h[0].set });
+  assert.equal(n2, 1); assert.equal(m2.lineAlerts[0].firedAt, now);
+}
 
 // 3) tổng kết ngày (22:05 VN)
 const t22 = Date.UTC(2026, 9, 20, 15, 5);
